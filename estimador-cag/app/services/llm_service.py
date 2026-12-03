@@ -1,14 +1,15 @@
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncGenerator
+from dataclasses import replace
 from functools import lru_cache
 
-from openai import AsyncOpenAI
-from openai.types.chat import ChatCompletion, ChatCompletionChunk
+import structlog
 
 from app.config import get_settings
 from app.context.examples import ESTIMATION_EXAMPLES
+from app.services.providers import PROVIDERS, Completion
 
-TEMPERATURE = 0.2  # estimar es casi determinista
-MAX_OUTPUT_TOKENS = 1500  # techo de seguridad, no control de longitud
+SECONDS_TO_MS = 1000
 
 SYSTEM_INSTRUCTIONS = """\
 Eres un estimador de proyectos de software con más de 15 años de experiencia.
@@ -21,6 +22,13 @@ Reglas:
 - Si la transcripción no da información suficiente, indica qué supuestos has hecho.
 - Responde solo con la estimación, en Markdown y en español."""
 
+log = structlog.get_logger()
+
+# Caché exact-match: (proveedor, modelo, transcripción) -> Completion.
+# ponytail: en memoria y sin límite, uno por proceso (FastAPI y Streamlit no la comparten);
+# pasar a LRU con tamaño o a Redis si crece o hay que compartirla.
+_cache: dict[tuple[str, str, str], Completion] = {}
+
 
 def build_system_prompt() -> str:
     examples = "\n\n".join(
@@ -31,38 +39,87 @@ def build_system_prompt() -> str:
 
 
 @lru_cache
-def _client() -> AsyncOpenAI:
+def _provider():
     settings = get_settings()
-    return AsyncOpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
+    return PROVIDERS[settings.llm_provider](settings)
 
 
-def _completion_params(transcript: str) -> dict:
+def _cache_key(transcript: str) -> tuple[str, str, str]:
     settings = get_settings()
-    if settings.llm_provider != "openai":
-        raise NotImplementedError(f"Proveedor no implementado: {settings.llm_provider}")
-    return {
-        "model": settings.llm_model,
-        "messages": [
-            {"role": "system", "content": build_system_prompt()},
-            {"role": "user", "content": transcript},
-        ],
-        "temperature": TEMPERATURE,
-        "max_tokens": MAX_OUTPUT_TOKENS,
-    }
+    return (settings.llm_provider, settings.llm_model, transcript)
 
 
-async def generate_estimation(transcript: str) -> ChatCompletion:
-    return await _client().chat.completions.create(**_completion_params(transcript))
+def _cache_hit(key: tuple[str, str, str]) -> Completion:
+    # Los tokens describen la respuesta guardada; el coste es el de esta llamada, que no hizo ninguna.
+    return replace(_cache[key], cached=True, cost_usd=0.0)
 
 
-async def stream_estimation(transcript: str) -> AsyncIterator[ChatCompletionChunk]:
-    """Misma llamada que generate_estimation, pero en streaming.
+def _elapsed_ms(started: float) -> int:
+    return round((time.perf_counter() - started) * SECONDS_TO_MS)
 
-    Devuelve los chunks tal cual: el texto va en choices[0].delta.content y el último
-    chunk (sin choices) trae el usage, gracias a include_usage.
-    """
-    stream = await _client().chat.completions.create(
-        **_completion_params(transcript), stream=True, stream_options={"include_usage": True}
+
+def _log_call(completion: Completion, started: float, mode: str) -> None:
+    log.info(
+        "llm_call",
+        mode=mode,
+        provider=get_settings().llm_provider,
+        model=completion.model,
+        input_tokens=completion.input_tokens,
+        output_tokens=completion.output_tokens,
+        cost_usd=completion.cost_usd,
+        latency_ms=_elapsed_ms(started),
+        cache_hit=completion.cached,
     )
-    async for chunk in stream:
-        yield chunk
+
+
+def _log_failure(exc: Exception, started: float, mode: str) -> None:
+    settings = get_settings()
+    log.error(
+        "llm_call_failed",
+        mode=mode,
+        provider=settings.llm_provider,
+        model=settings.llm_model,
+        latency_ms=_elapsed_ms(started),
+        error=str(exc),
+    )
+
+
+async def generate_estimation(transcript: str) -> Completion:
+    started = time.perf_counter()
+    key = _cache_key(transcript)
+    if key in _cache:
+        completion = _cache_hit(key)
+    else:
+        try:
+            completion = await _provider().complete(build_system_prompt(), transcript)
+        except Exception as exc:
+            _log_failure(exc, started, mode="complete")
+            raise
+        _cache[key] = completion
+    _log_call(completion, started, mode="complete")
+    return completion
+
+
+async def stream_estimation(transcript: str) -> AsyncGenerator[str | Completion]:
+    """Emite el texto a trozos y, como último elemento, el Completion con modelo y uso.
+
+    En un hit de caché el texto llega de una vez y no se llama al LLM.
+    """
+    started = time.perf_counter()
+    key = _cache_key(transcript)
+    if key in _cache:
+        completion = _cache_hit(key)
+        yield completion.text
+    else:
+        try:
+            async for item in _provider().stream(build_system_prompt(), transcript):
+                if isinstance(item, Completion):
+                    completion = item
+                else:
+                    yield item
+        except Exception as exc:
+            _log_failure(exc, started, mode="stream")
+            raise
+        _cache[key] = completion
+    _log_call(completion, started, mode="stream")
+    yield completion

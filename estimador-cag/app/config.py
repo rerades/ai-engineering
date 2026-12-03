@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None  # clave de OpenRouter
     openai_base_url: str = "https://openrouter.ai/api/v1"
     anthropic_api_key: str | None = None
+    anthropic_base_url: str | None = None  # vacío = API de Anthropic; https://openrouter.ai/api = OpenRouter
     llm_provider: Literal["openai", "anthropic"] = "openai"
     llm_model: str = "gpt-4o-mini"
     app_env: str = "development"
