@@ -47,8 +47,10 @@ La respuesta incluye `estimation`, `model`, `provider`, `input_tokens`, `output_
 | Proveedor | `.env` |
 |---|---|
 | OpenAI vía OpenRouter (por defecto) | `LLM_PROVIDER=openai`, `LLM_MODEL=openai/gpt-4o-mini`, `OPENAI_API_KEY=<clave de OpenRouter>` |
-| Anthropic directo | `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-opus-5-5`, `ANTHROPIC_API_KEY=sk-ant-...` |
+| Anthropic directo | `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY=sk-ant-...` |
 | Anthropic vía OpenRouter | Igual que el anterior, pero con `ANTHROPIC_API_KEY=<clave de OpenRouter>` y `ANTHROPIC_BASE_URL=https://openrouter.ai/api` |
+
+Con OpenRouter, la misma clave sirve para los dos proveedores y cambiar de modelo es solo cambiar `LLM_MODEL`. El modelo de Claude recomendado es `claude-haiku-5-5`: en la prueba costó $0.0008 por estimación, frente a $0.031 con `claude-opus-5-5`. La caché distingue por modelo, así que cambiarlo no reutiliza respuestas del anterior.
 
 Con Anthropic no se envía `temperature`, porque los Claude actuales la rechazan. `max_tokens` sube a 16000 porque el pensamiento adaptativo también consume tokens de salida.
 
@@ -92,8 +94,8 @@ Con `.streamlit/config.toml` (`runOnSave`) y `watchdog`, la app se recarga sola 
 | ✓ | Verificación (sesión 04) | Resultado |
 |---|---|---|
 | ✅ | `LLM_PROVIDER=openai` responde en `POST /estimate` y en Streamlit | `openai/gpt-4o-mini`, 944 tokens de entrada / 193 de salida, $0.00026 |
-| ✅ | `LLM_PROVIDER=anthropic` responde en `POST /estimate` y en Streamlit | `claude-opus-5-5` vía OpenRouter, 1537 / 1258 tokens, $0.031 |
-| ✅ | Streaming con los dos proveedores | Primer token: ~1 s con gpt-4o-mini, ~7 s con Opus 5.5 |
+| ✅ | `LLM_PROVIDER=anthropic` responde en `POST /estimate` y en Streamlit | `claude-haiku-5-5` vía OpenRouter: 1537 / 1293 tokens, $0.0008 (con `claude-opus-5-5`: 1537 / 1258, $0.031) |
+| ✅ | Streaming con los dos proveedores | Primer token: ~1 s con gpt-4o-mini, ~7 s con Opus 5.5 (Haiku 5.5 también probado en streaming) |
 | ✅ | La misma transcripción repetida sale de la caché | Segunda llamada con `cached: true`, 0 ms y coste 0, en la API y en Streamlit |
 | ✅ | Un log de structlog por llamada | Línea `llm_call` con proveedor, modelo, tokens, coste, latencia y `cache_hit` |
 | ✅ | Caja de texto + botón Enviar con historial | Historial `user, assistant, user, assistant` tras dos envíos |
