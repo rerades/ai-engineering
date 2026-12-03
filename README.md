@@ -17,9 +17,11 @@ Usa **CAG** (Cache-Augmented Generation): las estimaciones previas de `app/conte
 | `app/main.py` | La app de FastAPI, `GET /health` y el router montado en `/api/v1` |
 | `app/config.py` | `Settings` (Pydantic): lee la configuración de `.env` |
 | `app/routers/estimations.py` | `POST /api/v1/estimate` y los schemas de entrada y salida |
-| `app/services/llm_service.py` | Monta el system prompt con los ejemplos y llama al LLM |
+| `app/services/llm_service.py` | Monta el system prompt con los ejemplos, aplica la caché exact-match y registra cada llamada con structlog |
+| `app/services/providers.py` | Wrapper de proveedores: `OpenAIProvider` y `AnthropicProvider` con la misma interfaz (`complete` y `stream`), elegidos con `LLM_PROVIDER` |
 | `app/context/examples.py` | Tres estimaciones históricas (ficticias) |
-| `streamlit_app.py` | Chat Streamlit que reutiliza `generate_estimation` (mismo system prompt) |
+| `streamlit_app.py` | Chat Streamlit que reutiliza `stream_estimation` (mismo system prompt, misma caché) |
+| `tests/check_llm_service.py` | Comprueba la caché con un proveedor falso, sin gastar tokens |
 
 ## Puesta en marcha
 
@@ -36,7 +38,38 @@ curl -X POST http://localhost:8000/api/v1/estimate \
   -d '{"transcription": "El cliente necesita una landing page con formulario..."}'
 ```
 
-La respuesta incluye `estimation`, `model`, `provider`, `input_tokens`, `output_tokens`, `cost_usd` (lo que cobra OpenRouter de verdad) y `created_at`. Swagger está en `/docs`.
+La respuesta incluye `estimation`, `model`, `provider`, `input_tokens`, `output_tokens`, `cost_usd` (lo que cobra OpenRouter de verdad), `cached` y `created_at`. Swagger está en `/docs`.
+
+### Proveedores: OpenAI y Anthropic
+
+`LLM_PROVIDER` elige el SDK y `LLM_MODEL` el modelo de ese proveedor. Los dos devuelven un `Completion` con el mismo formato (texto, modelo, tokens, coste), así que el router y Streamlit no saben cuál responde.
+
+| Proveedor | `.env` |
+|---|---|
+| OpenAI vía OpenRouter (por defecto) | `LLM_PROVIDER=openai`, `LLM_MODEL=openai/gpt-4o-mini`, `OPENAI_API_KEY=<clave de OpenRouter>` |
+| Anthropic directo | `LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-haiku-5-5`, `ANTHROPIC_API_KEY=sk-ant-...` |
+| Anthropic vía OpenRouter | Igual que el anterior, pero con `ANTHROPIC_API_KEY=<clave de OpenRouter>` y `ANTHROPIC_BASE_URL=https://openrouter.ai/api` |
+
+Con OpenRouter, la misma clave sirve para los dos proveedores y cambiar de modelo es solo cambiar `LLM_MODEL`. El modelo de Claude recomendado es `claude-haiku-5-5`: en la prueba costó $0.0008 por estimación, frente a $0.031 con `claude-opus-5-5`. La caché distingue por modelo, así que cambiarlo no reutiliza respuestas del anterior.
+
+Con Anthropic no se envía `temperature`, porque los Claude actuales la rechazan. `max_tokens` sube a 16000 porque el pensamiento adaptativo también consume tokens de salida.
+
+### Caché y logs
+
+Una caché exact-match en memoria guarda cada respuesta por `(proveedor, modelo, transcripción)`. Si se repite la misma transcripción, la respuesta sale de la caché sin llamar al LLM, tanto en la API como en el streaming. En ese caso la respuesta lleva `cached: true` y `cost_usd: 0`. La caché vive en cada proceso, así que FastAPI y Streamlit no la comparten y se vacía al reiniciar.
+
+Cada llamada deja una línea de structlog en la consola:
+
+```
+[info] llm_call  cache_hit=False cost_usd=0.0002574 input_tokens=944 latency_ms=6180 mode=complete model=openai/gpt-4o-mini output_tokens=193 provider=openai
+[info] llm_call  cache_hit=True  cost_usd=0.0 input_tokens=944 latency_ms=0 mode=complete model=openai/gpt-4o-mini output_tokens=193 provider=openai
+```
+
+Si la llamada falla, la línea es `llm_call_failed`, con el error y la latencia.
+
+```bash
+uv run python -m tests.check_llm_service    # comprueba la caché sin llamar a ningún LLM
+```
 
 ### Chat Streamlit
 
@@ -44,9 +77,9 @@ La respuesta incluye `estimation`, `model`, `provider`, `input_tokens`, `output_
 uv run streamlit run streamlit_app.py    # http://localhost:8501, lee la misma .env
 ```
 
-Pega la transcripción en el chat: la estimación se va escribiendo en streaming (`st.write_stream` sobre `stream_estimation`) como mensaje del asistente, y el historial se mantiene mientras dure la sesión (`st.session_state`).
+Pega la transcripción en la caja de texto y pulsa **Enviar**. La estimación se va escribiendo en streaming (`st.write_stream` sobre `stream_estimation`) como mensaje del asistente, y el historial se mantiene mientras dure la sesión (`st.session_state`). La caja de texto va dentro de un `st.form`, así que escribir en ella no relanza la app hasta pulsar Enviar.
 
-El panel lateral enseña el contexto CAG: el system prompt (solo lectura), las estimaciones de ejemplo que se inyectan, el prompt completo tal como se envía y las métricas de la última llamada (modelo, tokens de entrada y salida, tiempo de respuesta y del primer token). Los tokens llegan en el último chunk del stream gracias a `stream_options={"include_usage": True}`.
+El panel lateral enseña el contexto CAG: el system prompt (solo lectura), las estimaciones de ejemplo que se inyectan, el prompt completo tal como se envía y las métricas de la última llamada (modelo, tokens de entrada y salida, tiempo de respuesta y del primer token, coste y si fue hit de caché).
 
 Con `.streamlit/config.toml` (`runOnSave`) y `watchdog`, la app se recarga sola al guardar, también los cambios en `app/`. Los cambios en `.env` sí requieren reiniciar.
 
@@ -57,6 +90,15 @@ Con `.streamlit/config.toml` (`runOnSave`) y `watchdog`, la app se recarga sola 
 | ✅ | La conversación persiste (varias preguntas seguidas) | Historial `user, assistant, user, assistant` |
 | ✅ | La respuesta llega en streaming | Primer token en ~1 s, respuesta completa en 5–7 s |
 | ✅ | La API key sale de `.env`, no del código | `Settings` (pydantic-settings) lee `OPENAI_API_KEY` |
+
+| ✓ | Verificación (sesión 04) | Resultado |
+|---|---|---|
+| ✅ | `LLM_PROVIDER=openai` responde en `POST /estimate` y en Streamlit | `openai/gpt-4o-mini`, 944 tokens de entrada / 193 de salida, $0.00026 |
+| ✅ | `LLM_PROVIDER=anthropic` responde en `POST /estimate` y en Streamlit | `claude-haiku-5-5` vía OpenRouter: 1537 / 1293 tokens, $0.0008 (con `claude-opus-5-5`: 1537 / 1258, $0.031) |
+| ✅ | Streaming con los dos proveedores | Primer token: ~1 s con gpt-4o-mini, ~7 s con Opus 5.5 (Haiku 5.5 también probado en streaming) |
+| ✅ | La misma transcripción repetida sale de la caché | Segunda llamada con `cached: true`, 0 ms y coste 0, en la API y en Streamlit |
+| ✅ | Un log de structlog por llamada | Línea `llm_call` con proveedor, modelo, tokens, coste, latencia y `cache_hit` |
+| ✅ | Caja de texto + botón Enviar con historial | Historial `user, assistant, user, assistant` tras dos envíos |
 
 ## Checklist de verificación
 

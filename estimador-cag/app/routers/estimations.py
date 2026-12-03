@@ -22,6 +22,7 @@ class EstimationResponse(BaseModel):
     input_tokens: int
     output_tokens: int
     cost_usd: float | None = Field(description="Coste real cobrado por OpenRouter (usage.cost)")
+    cached: bool = Field(description="True si la respuesta salió de la caché exact-match, sin llamar al LLM")
     created_at: datetime
 
 
@@ -32,11 +33,12 @@ async def estimate(request: EstimationRequest) -> EstimationResponse:
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Error llamando al LLM: {exc}") from exc
     return EstimationResponse(
-        estimation=completion.choices[0].message.content,
-        model=completion.model,  # el modelo que realmente sirvió la respuesta
+        estimation=completion.text,
+        model=completion.model,
         provider=get_settings().llm_provider,
-        input_tokens=completion.usage.prompt_tokens,
-        output_tokens=completion.usage.completion_tokens,
-        cost_usd=getattr(completion.usage, "cost", None),
+        input_tokens=completion.input_tokens,
+        output_tokens=completion.output_tokens,
+        cost_usd=completion.cost_usd,
+        cached=completion.cached,
         created_at=datetime.now(timezone.utc),
     )

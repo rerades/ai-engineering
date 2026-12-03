@@ -53,7 +53,7 @@
         const data = await response.json();
         if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
         const cost = data.cost_usd == null ? "n/d" : `$${data.cost_usd.toFixed(COST_DECIMALS)}`;
-        meta.textContent = `${data.model} · ${data.provider} · ${data.input_tokens} in / ${data.output_tokens} out · ${cost}`;
+        meta.textContent = `${data.model} · ${data.provider} · ${data.input_tokens} in / ${data.output_tokens} out · ${cost}${data.cached ? " · caché" : ""}`;
         result.innerHTML = DOMPurify.sanitize(marked.parse(data.estimation));
       } catch (error) {
         meta.className = "error";
